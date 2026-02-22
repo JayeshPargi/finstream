@@ -1,106 +1,96 @@
-from fastapi import FastAPI, Depends
-from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select
-import json
+import os
+import time
+from fastapi import FastAPI, HTTPException, Request, Response
+from pydantic import BaseModel
+from prometheus_client import generate_latest, CONTENT_TYPE_LATEST
 
-
-from app.db.database import engine, Base, get_db
-from app.db.models import Transaction
-from app.schemas.schemas import TransactionCreate
-from app.queue.redis_client import redis_client, QUEUE_NAME
-
-
-from prometheus_client import Counter, Gauge, generate_latest
-from fastapi.responses import Response
-
-app = FastAPI(title="FinStream - FinTech Data Pipeline")
-
-
-# Prometheus Metrics
-
-transactions_queued_total = Counter(
-    "finstream_api_transactions_queued_total",
-    "Total transactions accepted by API and pushed to Redis",
+from app.queue.redis_client import redis_client
+from monitoring.metrics import (
+    HTTP_REQUESTS_TOTAL,
+    HTTP_REQUEST_DURATION_SECONDS,
+    TX_QUEUED_TOTAL,
 )
 
-queue_depth_gauge = Gauge(
-    "finstream_api_queue_depth",
-    "Current Redis queue depth (measured by API)",
+QUEUE_NAME = os.getenv("REDIS_QUEUE", "transactions_queue")
+
+app = FastAPI(
+    title="FinStream API",
+    version="1.0.0",
+    description="High-throughput transaction ingestion service",
 )
 
+class Transaction(BaseModel):
+    transaction_id: str
+    symbol: str
+    price: float
+    quantity: int
+    timestamp: str
 
-# Startup
 
+# ---------- Metrics middleware ----------
+@app.middleware("http")
+async def prometheus_middleware(request: Request, call_next):
+    # Don't measure the metrics endpoint itself
+    if request.url.path == "/metrics":
+        return await call_next(request)
+
+    start = time.perf_counter()
+    status_code = 500
+    try:
+        response = await call_next(request)
+        status_code = response.status_code
+        return response
+    finally:
+        duration = time.perf_counter() - start
+        path = request.url.path
+        method = request.method
+        HTTP_REQUEST_DURATION_SECONDS.labels(method=method, path=path).observe(duration)
+        HTTP_REQUESTS_TOTAL.labels(method=method, path=path, status=str(status_code)).inc()
+
+
+# ---------- Startup / Shutdown ----------
 @app.on_event("startup")
-async def startup():
-    async with engine.begin() as conn:
-        await conn.run_sync(Base.metadata.create_all)
+async def startup_event():
+    try:
+        await redis_client.ping()
+        print("[api] Redis connection OK")
+    except Exception as e:
+        print(f"[api] Redis connection FAILED: {e}")
+
+@app.on_event("shutdown")
+async def shutdown_event():
+    await redis_client.close()
 
 
-# Health
-
-@app.get("/")
-async def root():
-    return {"message": "FinStream API is running"}
-
-
-
-# Metrics endpoint
-
+# ---------- Prometheus scrape endpoint ----------
 @app.get("/metrics")
 async def metrics():
-    return Response(generate_latest(), media_type="text/plain")
+    data = generate_latest()
+    return Response(content=data, media_type=CONTENT_TYPE_LATEST)
 
 
-
-# Create transaction (enqueue)
-
-@app.post("/transactions")
-async def create_transaction(
-    transaction: TransactionCreate,
-    db: AsyncSession = Depends(get_db),
-):
-    """
-    Accept transaction → push to Redis queue.
-    Worker will persist.
-    """
-
-    # Fraud logic
-    is_fraud = (
-        transaction.amount > 50000
-        or transaction.user_id % 13 == 0
-        or (
-            transaction.payment_method == "net_banking"
-            and transaction.amount > 30000
-        )
-    )
-
-    payload = {
-        "transaction_id": transaction.transaction_id,
-        "user_id": transaction.user_id,
-        "amount": transaction.amount,
-        "merchant": transaction.merchant,
-        "location": transaction.location,
-        "payment_method": transaction.payment_method,
-        "is_fraud": is_fraud,
-    }
-
-    #Push to Redis queue
-    redis_client.rpush(QUEUE_NAME, json.dumps(payload))
-    depth = redis_client.llen(QUEUE_NAME)
-
-    #Metrics
-    transactions_queued_total.inc()
-    depth = await redis_client.llen(QUEUE_NAME)
-    queue_depth_gauge.set(depth)
-
-    return {"status": "queued"}
+# ---------- Health ----------
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
 
 
+# ---------- Ingest ----------
+@app.post("/ingest")
+async def ingest(tx: Transaction):
+    try:
+        await redis_client.rpush(QUEUE_NAME, tx.model_dump_json())
+        TX_QUEUED_TOTAL.labels(queue=QUEUE_NAME).inc()
+        return {"status": "queued", "transaction_id": tx.transaction_id}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to enqueue transaction: {str(e)}")
 
-# Debug endpoint
 
-@app.get("/transactions")
-async def get_transactions(db: AsyncSession = Depends(get_db)):
-    result = await db.execute(select(Transaction))
-    return result.scalars().all()
+# ---------- Queue Depth ----------
+@app.get("/queue-depth")
+async def queue_depth():
+    try:
+        depth = await redis_client.llen(QUEUE_NAME)
+        return {"queue": QUEUE_NAME, "depth": depth}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Failed to fetch queue depth: {str(e)}")

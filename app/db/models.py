@@ -1,16 +1,19 @@
-from sqlalchemy import Column, Integer, String, Float, Boolean, DateTime
-from datetime import datetime
-from .database import Base
+from sqlalchemy import Column, Integer, Float, String, DateTime, UniqueConstraint
+from app.db.database import Base
 
-class Transaction(Base):
+class TransactionRecord(Base):
     __tablename__ = "transactions"
 
     id = Column(Integer, primary_key=True, index=True)
-    transaction_id = Column(String, unique=True, index=True)
-    user_id = Column(Integer, index=True)
-    amount = Column(Float)
-    merchant = Column(String)
-    location = Column(String)
-    payment_method = Column(String)
-    is_fraud = Column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    transaction_id = Column(String, nullable=False, unique=True, index=True)
+
+    symbol = Column(String, nullable=False, index=True)
+    price = Column(Float, nullable=False)
+    quantity = Column(Integer, nullable=False)
+
+    # store ISO string as text OR switch to DateTime parsing later
+    timestamp = Column(String, nullable=False)
+
+    __table_args__ = (
+        UniqueConstraint("transaction_id", name="uq_transaction_id"),
+    )
