@@ -1,0 +1,44 @@
+
+
+services:
+  postgres:
+    image: postgres:15
+    container_name: finstream_postgres
+    environment:
+      POSTGRES_USER: admin
+      POSTGRES_PASSWORD: admin
+      POSTGRES_DB: finstream_db
+    ports:
+      - "5432:5432"
+    volumes:
+      - finstream_pgdata:/var/lib/postgresql/data
+
+  redis:
+    image: redis:7
+    container_name: finstream_redis
+    ports:
+      - "6379:6379"
+
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: finstream_prometheus
+    volumes:
+      - ./monitoring/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+
+  grafana:
+    image: grafana/grafana:latest
+    container_name: finstream_grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: admin
+    depends_on:
+      - prometheus
+
+volumes:
+  finstream_pgdata:
