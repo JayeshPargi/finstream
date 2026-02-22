@@ -20,8 +20,10 @@ The pipeline is designed to handle high concurrency, maintain low latency, and p
 ---
 
 ## 🏗️ Architecture
+## 🏗️ System Architecture
 
-```
+![FinStream Architecture](docs/architecture.png)
+
 Clients (Locust Load Test)
         │
         ▼
